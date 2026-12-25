@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Maya English">
 <meta name="referrer" content="no-referrer">
 <title>Maya – תרגול אנגלית</title>
@@ -21,9 +22,15 @@ input,select{width:100%}
 #stage{position:relative;height:46vh;min-height:280px;border-radius:18px;overflow:hidden;background:linear-gradient(#2b3552,#151a2b)}
 #avatar{position:absolute;inset:0}
 #face{position:absolute;inset:0;margin:auto;width:170px}
-#caption{position:absolute;inset-inline:8px;bottom:8px;max-height:45%;overflow:auto;background:#000a;color:#fff;border-radius:12px;padding:8px 12px;font-size:17px}
+#caption{position:absolute;inset-inline:8px;bottom:8px;background:#000a;color:#fff;border-radius:12px;padding:6px 12px;font-size:18px;text-align:center}
 #caption:empty{display:none}
 #loading{position:absolute;top:8px;inset-inline:8px;color:#cbd5ff;font-size:13px;text-align:center}
+body.live{overflow:hidden}
+body.live #stage{position:fixed;inset:0;height:auto;border-radius:0;z-index:10}
+body.live #caption{bottom:calc(96px + env(safe-area-inset-bottom))}
+body.live #loading{top:calc(44px + env(safe-area-inset-top))}
+body.live #status{position:fixed;top:calc(8px + env(safe-area-inset-top));inset-inline:0;z-index:20;color:#cbd5ff}
+body.live footer{background:transparent;z-index:20}
 .check{display:flex;gap:8px;align-items:center}.check input{width:auto}
 #status{text-align:center;color:var(--mute);min-height:24px;font-size:14px}
 .msg{background:var(--card);border-radius:14px;padding:10px 14px;margin:8px 0}
@@ -48,7 +55,7 @@ dialog label{display:block;margin:10px 0 2px;font-size:14px}
   <select id="level" aria-label="רמה"><option value="B1">בינוני</option><option value="B2" selected>בינוני-גבוה</option><option value="C1">מתקדם</option></select>
 </div>
 <div id="stage">
-<div id="avatar"></div>
+<div id="avatar" dir="ltr"></div>
 <svg id="face" viewBox="0 0 200 200" role="img" aria-label="הדמות Maya">
   <circle cx="100" cy="104" r="78" fill="#5b3a29"/>
   <circle cx="100" cy="112" r="66" fill="#f1c7a5"/>
@@ -117,7 +124,7 @@ async function loadAvatar(){
     const {TalkingHead}=await import("talkinghead");
     const h=new TalkingHead($("avatar"),{lipsyncModules:["en"],cameraView:"head",cameraDistance:.5,cameraRotateEnable:false,cameraZoomEnable:false,modelFPS:30});
     await h.showAvatar({url:"https://cdn.jsdelivr.net/gh/met4citizen/TalkingHead@1.8.2/avatars/brunette.glb",body:"F",avatarMood:"neutral",lipsyncLang:"en"});
-    head=h;$("face").style.display="none";$("loading").textContent="";
+    head=h;$("face").style.display="none";$("loading").textContent="";frame();
   }catch(e){console.warn(e);$("avatar").textContent="";$("loading").textContent="הדמות התלת-ממדית לא נטענה, ממשיכים עם ציור."}
 }
 loadAvatar();
@@ -138,6 +145,34 @@ function estimate(text,ms){
   for(const w of words){const d=ms*(w.length+1)/total;wtimes.push(t);wdurations.push(d*.9);t+=d}
   return {words,wtimes,wdurations};
 }
+// fit the words onto the parts of the audio where there is actually sound
+function align(text,buffer){
+  const data=buffer.getChannelData(0),step=Math.round(buffer.sampleRate/100),level=[];
+  for(let i=0;i<data.length;i+=step){
+    let sum=0,n=0;for(let k=i;k<i+step&&k<data.length;k++){sum+=data[k]*data[k];n++}
+    level.push(Math.sqrt(sum/n));
+  }
+  const peak=[...level].sort((a,b)=>a-b)[Math.floor(level.length*.95)]||0;
+  const voiced=[];level.forEach((v,i)=>{if(v>peak*.1) voiced.push(i*10)});
+  if(voiced.length<10) return estimate(text,buffer.duration*1000);
+  const r=estimate(text,voiced.length*10);
+  const at=t=>voiced[Math.min(voiced.length-1,Math.max(0,Math.floor(t/10)))];
+  const starts=r.wtimes.map(at);
+  r.wdurations=r.wtimes.map((t,i)=>Math.max(60,at(t+r.wdurations[i])-starts[i]));
+  r.wtimes=starts;
+  return r;
+}
+// short subtitle lines, each with the moment it starts
+function lines(text){
+  const out=[];let cur=[],first=0;
+  const words=text.split(/\s+/).filter(Boolean);
+  words.forEach((w,i)=>{
+    cur.push(w);
+    if(cur.length>=7||/[.?!]$/.test(w)||i===words.length-1||(cur.length>=4&&/[,;:]$/.test(w))){out.push({first,text:cur.join(" ")});first=i+1;cur=[]}
+  });
+  return {words:words.length,out};
+}
+const caption=t=>$("caption").textContent=t;
 const xml=t=>t.replace(/[<>&"']/g,c=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;","'":"&apos;"}[c]));
 async function azureVoice(text){
   await loadSdk();
@@ -150,7 +185,7 @@ async function azureVoice(text){
     const r=await new Promise((res,rej)=>synth.speakSsmlAsync(ssml,res,rej));
     if(r.reason!==S.ResultReason.SynthesizingAudioCompleted) throw new Error(r.errorDetails);
     const buffer=await audioCtx().decodeAudioData(r.audioData.slice(0));
-    return {buffer,...(words.length?{words,wtimes,wdurations}:estimate(text,buffer.duration*1000))};
+    return {buffer,text,...(words.length?{words,wtimes,wdurations}:align(text,buffer))};
   } finally { synth.close(); }
 }
 async function geminiVoice(text){
@@ -165,7 +200,7 @@ async function geminiVoice(text){
     if(!data) continue;
     const bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0));
     const buffer=await audioCtx().decodeAudioData(bytes.buffer);
-    return {buffer,...estimate(text,buffer.duration*1000)};
+    return {buffer,text,...align(text,buffer)};
   }
   ttsCooling=Date.now()+600000;
   throw new Error("gemini tts unavailable");
@@ -179,22 +214,37 @@ function systemVoice(text){
     const pick=v.find(v=>/Premium|Enhanced/.test(v.name))||v.find(v=>/Samantha|Ava|Zoe/.test(v.name))||v[0];
     if(pick) u.voice=pick;
     const guard=setTimeout(done,2000+text.length*110);
-    function done(){clearTimeout(guard);mouth(false);res()}
-    u.onstart=()=>{mouth(true);head?.speakAudio(estimate(text,text.length*65))};
+    function done(){clearTimeout(guard);timers.forEach(clearTimeout);mouth(false);res()}
+    const {out}=lines(text);let timers=[],exact=false;
+    caption(out[0]?.text||"");
+    u.onstart=()=>{
+      mouth(true);head?.speakAudio(estimate(text,text.length*65));
+      timers=out.map(l=>setTimeout(()=>{if(!exact) caption(l.text)},text.split(/\s+/).slice(0,l.first).join(" ").length*68));
+    };
+    u.onboundary=e=>{
+      exact=true;const n=text.slice(0,e.charIndex).split(/\s+/).filter(Boolean).length;
+      const l=[...out].reverse().find(l=>l.first<=n);if(l) caption(l.text);
+    };
     u.onend=u.onerror=done;
     speechSynthesis.speak(u);
   });
 }
+let captionTimers=[];
 async function play(v){
   const ms=v.buffer.duration*1000;
+  const {words,out}=lines(v.text);
+  const marks=out.map(l=>({text:l.text,time:v.wtimes[Math.min(v.wtimes.length-1,Math.round(l.first*v.wtimes.length/words))]||0}));
+  caption(marks[0]?.text||"");
   if(head){
-    head.speakAudio({audio:v.buffer,words:v.words,wtimes:v.wtimes,wdurations:v.wdurations});
+    head.speakAudio({audio:v.buffer,words:v.words,wtimes:v.wtimes,wdurations:v.wdurations,
+      markers:marks.map(m=>()=>caption(m.text)),mtimes:marks.map(m=>m.time)});
     await sleep(ms+350);
   }else{
     await new Promise(res=>{
       playing=audioCtx().createBufferSource();playing.buffer=v.buffer;playing.connect(audioCtx().destination);
       const guard=setTimeout(res,ms+1500);
       playing.onended=()=>{clearTimeout(guard);mouth(false);res()};
+      captionTimers=marks.map(m=>setTimeout(()=>caption(m.text),m.time));
       mouth(true);playing.start();
     });
   }
@@ -206,11 +256,12 @@ async function speak(text,alive){
   if(Date.now()>ttsCooling) try{v=await within(12000,geminiVoice(text))}catch(e){console.warn(e);ttsCooling=Math.max(ttsCooling,Date.now()+60000)}
   if(!v&&alive()&&cfg.akey&&cfg.aregion&&!azureOff) try{v=await within(8000,azureVoice(text))}catch(e){console.warn(e)}
   if(!alive()) return;
-  $("caption").textContent=text;status("Maya מדברת…");
+  status("Maya מדברת…");
   if(v) await play(v); else await systemVoice(text);
 }
 function hush(){
   head?.stopSpeaking();try{playing?.stop()}catch{}
+  captionTimers.forEach(clearTimeout);caption("");
   window.speechSynthesis?.cancel();mouth(false);
 }
 
@@ -384,8 +435,17 @@ function onAudio(f,rate){
 
 function setState(s){
   state=s;const b=$("mic");
+  const live=s!=="off";
+  if(document.body.classList.contains("live")!==live){document.body.classList.toggle("live",live);frame()}
   b.classList.toggle("on",s!=="off");b.classList.toggle("listening",s==="listening");
   b.textContent=s==="off"?"▶️ התחל שיחה":"⏹ עצור שיחה";
+}
+// pull the camera back when the picture fills a tall screen
+function frame(){
+  if(!head) return;
+  head.onResize();
+  if(document.body.classList.contains("live")) head.setView("upper",{cameraDistance:0});
+  else head.setView("head",{cameraDistance:.5});
 }
 function listen(){resetVad();setState("listening");status("מקשיבה… דבר כשתרצה (לחיצה על הדמות מסיימת תור)")}
 
