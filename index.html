@@ -1,0 +1,326 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Maya English">
+<meta name="referrer" content="no-referrer">
+<title>Maya – תרגול אנגלית</title>
+<style>
+:root{--bg:#f6f4ef;--card:#fff;--ink:#1f2430;--mute:#6b7280;--accent:#3b5bdb;--good:#2b8a3e;--warn:#b45309}
+@media (prefers-color-scheme:dark){:root{--bg:#14161c;--card:#20232c;--ink:#eceef3;--mute:#9aa1ad;--accent:#7c93ff;--good:#69db7c;--warn:#ffb454}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 -apple-system,system-ui,sans-serif;padding:env(safe-area-inset-top) 14px 150px;max-width:640px;margin-inline:auto}
+header{display:flex;gap:8px;align-items:center;padding:10px 0}
+header b{flex:1;font-size:18px}
+button,select,input{font:inherit;color:inherit;background:var(--card);border:1px solid #8884;border-radius:10px;padding:8px 12px}
+input,select{width:100%}
+.row{display:flex;gap:8px;margin-bottom:8px}
+#face{display:block;margin:4px auto;width:170px}
+#status{text-align:center;color:var(--mute);min-height:24px;font-size:14px}
+.msg{background:var(--card);border-radius:14px;padding:10px 14px;margin:8px 0}
+.en{direction:ltr;text-align:left;unicode-bidi:plaintext}
+.me{border-inline-start:4px solid var(--accent)}
+.fix{margin-top:8px;border-top:1px solid #8883;padding-top:8px}
+.said{text-decoration:line-through;color:var(--warn)}
+.better{color:var(--good);font-weight:600}
+.small{font-size:14px;color:var(--mute)}
+footer{position:fixed;inset-inline:0;bottom:0;background:var(--bg);padding:10px 14px calc(10px + env(safe-area-inset-bottom));text-align:center}
+#mic{width:100%;max-width:612px;padding:16px;font-size:18px;background:var(--accent);color:#fff;border:0}
+#mic.rec{background:#c92a2a}
+#mic:disabled{opacity:.5}
+dialog{background:var(--bg);color:var(--ink);border:0;border-radius:16px;width:min(94vw,520px);padding:16px}
+dialog label{display:block;margin:10px 0 2px;font-size:14px}
+</style>
+</head>
+<body>
+<header><b>Maya</b><button id="histBtn">הטעויות שלי</button><button id="setBtn">הגדרות</button></header>
+<div class="row">
+  <select id="mode" aria-label="סוג שיחה"></select>
+  <select id="level" aria-label="רמה"><option value="B1">בינוני</option><option value="B2" selected>בינוני-גבוה</option><option value="C1">מתקדם</option></select>
+</div>
+<svg id="face" viewBox="0 0 200 200" role="img" aria-label="הדמות Maya">
+  <circle cx="100" cy="104" r="78" fill="#5b3a29"/>
+  <circle cx="100" cy="112" r="66" fill="#f1c7a5"/>
+  <path d="M36 96Q52 34 112 44Q156 52 166 100Q128 92 104 66Q82 92 36 96Z" fill="#5b3a29"/>
+  <g id="eyes" fill="#2b2b33"><ellipse cx="76" cy="111" rx="7" ry="9"/><ellipse cx="124" cy="111" rx="7" ry="9"/></g>
+  <circle cx="62" cy="134" r="9" fill="#ee9d92" opacity=".55"/><circle cx="138" cy="134" r="9" fill="#ee9d92" opacity=".55"/>
+  <ellipse id="mouth" cx="100" cy="148" rx="17" ry="4" fill="#8e3b46"/>
+</svg>
+<div id="status"></div>
+<div class="row" style="justify-content:center"><button id="start">התחל שיחה</button><button id="replay">השמע שוב</button></div>
+<div id="log"></div>
+<footer><button id="mic" disabled>🎤 לחץ כדי לדבר</button></footer>
+
+<dialog id="settings">
+  <b>הגדרות</b>
+  <p class="small">המפתחות נשמרים רק במכשיר הזה. אל תשתף אותם ואל תדביק אותם בצ'אט.</p>
+  <label>מפתח Gemini (חובה)</label><input id="gkey" type="password" autocomplete="off" dir="ltr">
+  <label>מודלים לפי סדר עדיפות (מופרדים בפסיק)</label><input id="models" dir="ltr">
+  <label>מפתח Azure Speech (לציון הגייה, לא חובה)</label><input id="akey" type="password" autocomplete="off" dir="ltr">
+  <label>אזור Azure, למשל westeurope</label><input id="aregion" dir="ltr">
+  <p class="small" id="usage"></p>
+  <div class="row"><button id="save">שמור</button><button id="close">סגור</button></div>
+</dialog>
+<dialog id="history"><b>טעויות אחרונות</b><div id="histList"></div><div class="row"><button id="drill">תרגל אותן איתי</button><button id="hclose">סגור</button></div></dialog>
+
+<script>
+const $=id=>document.getElementById(id);
+const MODES={
+  daily:["שיחת יום-יום","casual everyday conversation: routine, hobbies, plans, friends"],
+  business:["שיחה עסקית","a business conversation: meetings, negotiation, presenting an idea, professional email-style phrasing"],
+  interview:["ראיון עבודה","a realistic job interview; you are the interviewer. First ask which role the learner wants"],
+  travel:["טיסות ומלונות","travel situations role-play: airport, hotel, directions, problems"],
+  restaurant:["מסעדה וקניות","role-play in restaurants and shops"],
+  phone:["שיחת טלפון","a phone call role-play: scheduling, complaints, customer service"],
+  legal:["אנגלית משפטית","discussing legal concepts in plain and formal English, e.g. property and contract law"],
+  debate:["דיון ודעות","a friendly debate on a light topic, pushing the learner to justify opinions"],
+  drill:["תרגול הטעויות שלי","practice targeting the learner's past mistakes listed below"]
+};
+for(const [k,v] of Object.entries(MODES)) $("mode").add(new Option(v[0],k));
+
+const store={
+  get(k,d){try{return JSON.parse(localStorage.getItem(k))??d}catch{return d}},
+  set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}
+};
+const DEFAULT_MODELS="gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.8-flash";
+let cfg=store.get("cfg",{gkey:"",akey:"",aregion:"",models:DEFAULT_MODELS});
+let turns=[],lastReply="",busy=false,recorder=null,azureOff=false;
+
+function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
+const status=t=>$("status").textContent=t;
+
+/* ---------- character and voice ---------- */
+let mouthTimer=null;
+function mouth(on){
+  clearInterval(mouthTimer);
+  $("mouth").setAttribute("ry",4);
+  if(on) mouthTimer=setInterval(()=>$("mouth").setAttribute("ry",3+Math.random()*11),110);
+}
+setInterval(()=>{$("eyes").style.visibility="hidden";setTimeout(()=>$("eyes").style.visibility="",130)},3800);
+function speak(text){
+  if(!("speechSynthesis" in window)||!text) return;
+  speechSynthesis.cancel();
+  const u=new SpeechSynthesisUtterance(text);
+  u.lang="en-US";u.rate=.95;
+  const v=speechSynthesis.getVoices().filter(v=>v.lang==="en-US");
+  const pick=v.find(v=>/Samantha|Ava|Zoe/.test(v.name))||v[0];
+  if(pick) u.voice=pick;
+  u.onstart=()=>mouth(true);u.onend=u.onerror=()=>mouth(false);
+  speechSynthesis.speak(u);
+}
+// iOS only allows speech after a tap, so unlock it on the first one
+let unlocked=false;
+function unlock(){if(!unlocked&&"speechSynthesis" in window){speechSynthesis.speak(new SpeechSynthesisUtterance(""));unlocked=true}}
+
+/* ---------- Gemini with model fallback ---------- */
+const cooling={};
+async function gemini(parts){
+  const system=`You are Maya, a warm, sharp English speaking coach in a voice app. The learner's native language is Hebrew. Level: ${$("level").value}.
+Scenario: ${MODES[$("mode").value][1]}.
+${$("mode").value==="drill"?"Past mistakes: "+JSON.stringify(store.get("mistakes",[]).slice(-15)):""}
+Run it as questions and answers: react briefly to what they said, then ask exactly ONE question. Keep reply under 45 words.
+If audio is attached, transcribe EXACTLY what was said, keeping every mistake; never clean it up.
+Correct mainly word choice, expressions and sentence structure, plus clear pronunciation problems you actually hear. Only real problems, at most 4. If it was good, return no corrections.
+Return only JSON: {"heard":string,"corrections":[{"said":string,"better":string,"why_he":string}],"natural_version":string,"pronunciation_he":string,"reply":string}
+why_he and pronunciation_he are in Hebrew. pronunciation_he may be empty. For the opening turn, only "reply" is non-empty.`;
+  const contents=turns.slice(-12).map(t=>({role:t.role,parts:[{text:t.text}]}));
+  contents.push({role:"user",parts});
+  const models=cfg.models.split(",").map(s=>s.trim()).filter(Boolean);
+  let last="לא הוגדר מודל";
+  for(const m of models){
+    if(cooling[m]>Date.now()) {last="המכסה הסתיימה כרגע בכל המודלים";continue}
+    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`,{
+      method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.gkey},
+      body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents,generationConfig:{responseMimeType:"application/json"}})
+    });
+    if(r.ok){
+      const d=await r.json();
+      const txt=(d.candidates?.[0]?.content?.parts||[]).filter(p=>!p.thought).map(p=>p.text||"").join("");
+      try{const j=JSON.parse(txt.replace(/^```(json)?|```$/g,"").trim());if(j.reply){j.model=m;return j}}catch{}
+      last="התקבלה תשובה לא תקינה";continue;
+    }
+    const err=await r.json().catch(()=>({}));
+    last=`${r.status}: ${err.error?.message||r.statusText}`;
+    if(r.status===429) cooling[m]=Date.now()+60000;
+    else if(r.status===401||r.status===403||/API key/i.test(last)) break;
+  }
+  throw new Error(last);
+}
+
+/* ---------- audio ---------- */
+async function startRecording(){
+  const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+  const rec=new MediaRecorder(stream),chunks=[];
+  rec.ondataavailable=e=>chunks.push(e.data);
+  const done=new Promise(res=>rec.onstop=()=>{stream.getTracks().forEach(t=>t.stop());res(new Blob(chunks,{type:rec.mimeType}))});
+  rec.start();
+  const timeout=setTimeout(()=>{if(recorder)$("mic").click()},45000);
+  return {stop(){clearTimeout(timeout);rec.stop();return done}};
+}
+async function toPcm16k(blob){
+  const ctx=new (window.AudioContext||window.webkitAudioContext)();
+  const src=await ctx.decodeAudioData(await blob.arrayBuffer());ctx.close();
+  const off=new OfflineAudioContext(1,Math.ceil(src.duration*16000),16000);
+  const n=off.createBufferSource();n.buffer=src;n.connect(off.destination);n.start();
+  const f=(await off.startRendering()).getChannelData(0);
+  const pcm=new Int16Array(f.length);
+  for(let i=0;i<f.length;i++) pcm[i]=Math.max(-1,Math.min(1,f[i]))*32767;
+  return pcm;
+}
+function wavBase64(pcm){
+  const b=new ArrayBuffer(44+pcm.length*2),v=new DataView(b);
+  const s=(o,t)=>[...t].forEach((c,i)=>v.setUint8(o+i,c.charCodeAt(0)));
+  s(0,"RIFF");v.setUint32(4,36+pcm.length*2,true);s(8,"WAVEfmt ");v.setUint32(16,16,true);v.setUint16(20,1,true);v.setUint16(22,1,true);
+  v.setUint32(24,16000,true);v.setUint32(28,32000,true);v.setUint16(32,2,true);v.setUint16(34,16,true);s(36,"data");v.setUint32(40,pcm.length*2,true);
+  new Int16Array(b,44).set(pcm);
+  const u=new Uint8Array(b);let str="";
+  for(let i=0;i<u.length;i+=32768) str+=String.fromCharCode(...u.subarray(i,i+32768));
+  return btoa(str);
+}
+
+/* ---------- Azure pronunciation assessment ---------- */
+const SDK_URL="https://cdn.jsdelivr.net/npm/microsoft-cognitiveservices-speech-sdk@1.53.0/distrib/browser/microsoft.cognitiveservices.speech.sdk.bundle-min.js";
+let sdkLoading=null;
+function loadSdk(){
+  return sdkLoading??=new Promise((res,rej)=>{
+    const s=document.createElement("script");s.src=SDK_URL;s.integrity="sha384-YG0CfpDhvvBF6YvDNHgeAPtRBdnkEnbLtXyPhAfT+dB7uCoCZgcIruOnhmQhJQqv";s.crossOrigin="anonymous";
+    s.onload=res;s.onerror=()=>{sdkLoading=null;rej(new Error("SDK"))};document.head.append(s);
+  });
+}
+const month=()=>new Date().toISOString().slice(0,7);
+const usedSec=()=>store.get("azure-"+month(),0);
+async function assess(pcm){
+  await loadSdk();
+  const S=window.SpeechSDK;
+  const sc=S.SpeechConfig.fromSubscription(cfg.akey,cfg.aregion);sc.speechRecognitionLanguage="en-US";
+  const push=S.AudioInputStream.createPushStream(S.AudioStreamFormat.getWaveFormatPCM(16000,16,1));
+  push.write(pcm.buffer);push.close();
+  const reco=new S.SpeechRecognizer(sc,S.AudioConfig.fromStreamInput(push));
+  new S.PronunciationAssessmentConfig("",S.PronunciationAssessmentGradingSystem.HundredMark,S.PronunciationAssessmentGranularity.Phoneme,false).applyTo(reco);
+  const found=[];
+  try{
+    await new Promise((res,rej)=>{
+      const t=setTimeout(res,30000),end=()=>{clearTimeout(t);res()};
+      reco.recognized=(_,e)=>{
+        if(e.result.reason!==S.ResultReason.RecognizedSpeech) return;
+        const j=JSON.parse(e.result.properties.getProperty(S.PropertyId.SpeechServiceResponse_JsonResult));
+        if(j.NBest?.[0]) found.push(j.NBest[0]);
+      };
+      reco.canceled=(_,e)=>{if(e.reason===S.CancellationReason.Error){clearTimeout(t);rej(new Error(e.errorDetails))}else end()};
+      reco.sessionStopped=end;
+      reco.startContinuousRecognitionAsync(()=>{},rej);
+    });
+  } finally { reco.close(); }
+  store.set("azure-"+month(),usedSec()+Math.ceil(pcm.length/16000));
+  const words=found.flatMap(n=>n.Words||[]);
+  if(!words.length) return null;
+  const score=w=>w.PronunciationAssessment?.AccuracyScore??100;
+  return {
+    score:Math.round(words.reduce((a,w)=>a+score(w),0)/words.length),
+    weak:words.filter(w=>score(w)<75).slice(0,5).map(w=>({
+      word:w.Word,score:Math.round(score(w)),
+      sounds:(w.Phonemes||[]).filter(p=>(p.PronunciationAssessment?.AccuracyScore??100)<60).map(p=>p.Phoneme).filter(Boolean)
+    }))
+  };
+}
+
+/* ---------- UI ---------- */
+function show(j,pron,isAnswer,note){
+  if(isAnswer){
+    const me=el("div","msg me");
+    me.append(el("div","en",j.heard||""));
+    for(const c of j.corrections||[]){
+      const d=el("div","fix"),line=el("div","en");
+      line.append(el("span","said",c.said),el("span",null," → "),el("span","better",c.better));
+      d.append(line,el("div","small",c.why_he));me.append(d);
+    }
+    if(!(j.corrections||[]).length) me.append(el("div","fix better","ניסוח טוב, בלי תיקונים"));
+    if(j.natural_version){const d=el("div","fix");d.append(el("div","small","ככה זה יישמע טבעי:"),el("div","en",j.natural_version));me.append(d)}
+    if(pron){
+      const d=el("div","fix");d.append(el("div",null,`ציון הגייה: ${pron.score}`));
+      for(const w of pron.weak) d.append(el("div","en small",`${w.word} — ${w.score}${w.sounds.length?" /"+w.sounds.join("/, /")+"/":""}`));
+      me.append(d);
+    }
+    if(j.pronunciation_he) me.append(el("div","small",j.pronunciation_he));
+    if(note) me.append(el("div","small",note));
+    $("log").append(me);
+  }
+  const bot=el("div","msg en",j.reply);$("log").append(bot);
+  lastReply=j.reply;speak(j.reply);
+  (isAnswer?bot.previousSibling:bot).scrollIntoView({behavior:"smooth"});
+}
+function setBusy(b){busy=b;$("mic").disabled=b||!turns.length;$("start").disabled=b}
+
+async function start(){
+  unlock();
+  if(!cfg.gkey){openSettings();return}
+  turns=[];$("log").textContent="";setBusy(true);status("Maya חושבת…");
+  try{
+    const kickoff="Start the conversation now with a short greeting and your first question.";
+    const j=await gemini([{text:kickoff}]);
+    turns.push({role:"user",text:kickoff},{role:"model",text:j.reply});
+    show(j,null,false);status("");
+  }catch(e){status("שגיאה: "+e.message)}
+  setBusy(false);
+}
+$("start").onclick=start;
+$("replay").onclick=()=>{unlock();speak(lastReply)};
+$("mode").onchange=$("level").onchange=()=>{turns=[];speechSynthesis?.cancel();mouth(false);$("log").textContent="";status("לחץ \"התחל שיחה\"");setBusy(false)};
+
+$("mic").onclick=async()=>{
+  unlock();
+  const b=$("mic");
+  if(!recorder){
+    if(busy) return;
+    speechSynthesis?.cancel();mouth(false);
+    b.disabled=true;
+    try{recorder=await startRecording()}catch{status("אין גישה למיקרופון. אשר אותה בהגדרות הדפדפן.");b.disabled=false;return}
+    b.disabled=false;b.classList.add("rec");b.textContent="⏹ סיימתי לדבר";status("מקשיבה… (עד 45 שניות)");
+    return;
+  }
+  const r=recorder;recorder=null;b.classList.remove("rec");b.textContent="🎤 לחץ כדי לדבר";
+  setBusy(true);status("בודקת את התשובה…");
+  try{
+    const pcm=await toPcm16k(await r.stop());
+    let pron=null,note="";
+    if(cfg.akey&&cfg.aregion&&!azureOff){
+      if(usedSec()>=5*3600) note="מצב גיבוי: מכסת Azure החודשית נגמרה, בלי ציון הגייה.";
+      else try{pron=await assess(pcm)}catch(e){azureOff=true;note="מצב גיבוי: Azure לא זמין כרגע, בלי ציון הגייה."}
+    }
+    const parts=[{inlineData:{mimeType:"audio/wav",data:wavBase64(pcm)}},{text:"This is my spoken answer."+(pron?" Pronunciation assessment data: "+JSON.stringify(pron):"")}];
+    const j=await gemini(parts);
+    turns.push({role:"user",text:j.heard||"(unclear)"},{role:"model",text:j.reply});
+    const all=store.get("mistakes",[]);
+    for(const c of j.corrections||[]) all.push({said:c.said,better:c.better,why_he:c.why_he});
+    store.set("mistakes",all.slice(-100));
+    show(j,pron,true,note);status("");
+  }catch(e){status("שגיאה: "+e.message+" — נסה להקליט שוב")}
+  setBusy(false);
+};
+
+function openSettings(){
+  $("gkey").value=cfg.gkey;$("akey").value=cfg.akey;$("aregion").value=cfg.aregion;$("models").value=cfg.models;
+  $("usage").textContent=`שימוש ב-Azure החודש במכשיר הזה: ${Math.round(usedSec()/60)} מתוך 300 דקות (הערכה)`;
+  $("settings").showModal();
+}
+$("setBtn").onclick=openSettings;
+$("close").onclick=()=>$("settings").close();
+$("save").onclick=()=>{
+  cfg={gkey:$("gkey").value.trim(),akey:$("akey").value.trim(),aregion:$("aregion").value.trim().toLowerCase(),models:$("models").value.trim()||DEFAULT_MODELS};
+  store.set("cfg",cfg);azureOff=false;$("settings").close();status("נשמר. לחץ \"התחל שיחה\"");
+};
+$("histBtn").onclick=()=>{
+  const list=$("histList");list.textContent="";
+  const m=store.get("mistakes",[]).slice(-30).reverse();
+  if(!m.length) list.append(el("p","small","עדיין אין."));
+  for(const c of m){const d=el("div","msg"),l=el("div","en");l.append(el("span","said",c.said),el("span",null," → "),el("span","better",c.better));d.append(l,el("div","small",c.why_he));list.append(d)}
+  $("history").showModal();
+};
+$("hclose").onclick=()=>$("history").close();
+$("drill").onclick=()=>{$("history").close();$("mode").value="drill";start()};
+status("לחץ \"התחל שיחה\"");
+</script>
+</body>
+</html>
