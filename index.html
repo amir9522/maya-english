@@ -76,9 +76,12 @@ dialog label{display:block;margin:10px 0 2px;font-size:14px}
   <p class="small">המפתחות נשמרים רק במכשיר הזה. אל תשתף אותם ואל תדביק אותם בצ'אט.</p>
   <label>מפתח Gemini (חובה)</label><input id="gkey" type="password" autocomplete="off" dir="ltr">
   <label>מודלים לפי סדר עדיפות (מופרדים בפסיק)</label><input id="models" dir="ltr">
+  <label>מפתח Google Cloud Text-to-Speech (קול טבעי Chirp 3 HD, לא חובה)</label><input id="tkey" type="password" autocomplete="off" dir="ltr">
   <label>מפתח Azure Speech (לציון הגייה, לא חובה)</label><input id="akey" type="password" autocomplete="off" dir="ltr">
   <label>אזור Azure, למשל westeurope</label><input id="aregion" dir="ltr">
   <label>כמה שקט נחשב שסיימת לדבר</label><select id="pause"><option value="1.2">קצר (1.2 שניות)</option><option value="1.8">רגיל (1.8 שניות)</option><option value="2.8">ארוך (2.8 שניות)</option></select>
+  <label class="check"><input type="checkbox" id="live"> שיחה חיה: Maya מקשיבה תוך כדי שאתה מדבר (מומלץ)</label>
+  <label class="check"><input type="checkbox" id="retry"> הזדמנות שנייה: לחזור על המשפט אחרי תיקון</label>
   <label class="check"><input type="checkbox" id="aloud"> להקריא תיקונים בקול (מומלץ בנהיגה)</label>
   <p class="small">דמות: Ready Player Me, ברישיון CC BY-NC 4.0. מנוע: TalkingHead (MIT).</p>
   <p class="small" id="usage"></p>
@@ -106,7 +109,7 @@ const store={
   set(k,v){try{localStorage.setItem(k,JSON.stringify(v))}catch{}}
 };
 const DEFAULT_MODELS="gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.8-flash";
-let cfg={gkey:"",akey:"",aregion:"",models:DEFAULT_MODELS,pause:1.8,aloud:true,...store.get("cfg",{})};
+let cfg={gkey:"",akey:"",aregion:"",models:DEFAULT_MODELS,pause:1.8,aloud:true,retry:true,live:true,...store.get("cfg",{})};
 let turns=[],azureOff=false,head=null;
 
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e}
@@ -130,13 +133,15 @@ async function loadAvatar(){
 loadAvatar();
 
 /* ---------- voice: Gemini, then Azure, then the phone ---------- */
-let ownCtx=null,playing=null,ttsCooling=0;
+let ownCtx=null,playing=null;
 const audioCtx=()=>head?.audioCtx||(ownCtx??=new (window.AudioContext||window.webkitAudioContext)());
 function unlock(){
-  if(navigator.audioSession) try{navigator.audioSession.type="play-and-record"}catch{}
+  route("playback");
   audioCtx().resume?.();
   if("speechSynthesis" in window) speechSynthesis.speak(new SpeechSynthesisUtterance(""));
 }
+// iPhone keeps Bluetooth in "call" mode while the mic is open, so switch between turns
+function route(type){if(navigator.audioSession) try{navigator.audioSession.type=type}catch{}}
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 const within=(ms,p)=>Promise.race([p,sleep(ms).then(()=>{throw new Error("timeout")})]);
 function estimate(text,ms){
@@ -188,22 +193,51 @@ async function azureVoice(text){
     return {buffer,text,...(words.length?{words,wtimes,wdurations}:align(text,buffer))};
   } finally { synth.close(); }
 }
+const ttsRest={};
 async function geminiVoice(text){
-  for(const model of ["gemini-3.8-flash-tts","gemini-3.8-flash-lite-tts"]){
+  for(const model of ["gemini-3.8-flash-tts","gemini-3.8-flash-lite-tts","gemini-3.1-flash-tts-preview","gemini-2.5-flash-preview-tts"]){
+    if(ttsRest[model]>Date.now()) continue;
     const r=await fetch("https://generativelanguage.googleapis.com/v1beta/interactions",{
       method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.gkey},
       body:JSON.stringify({model,input:[{type:"user_input",content:[{type:"text",text}]}],response_format:{type:"audio"},generation_config:{speech_config:[{voice:"Sulafat"}]}})
     });
-    if(!r.ok) continue;
+    if(!r.ok){
+      const body=await r.text().catch(()=>"");
+      ttsRest[model]=Date.now()+(r.status===429&&!/per ?day/i.test(body)?65000:3600000);
+      continue;
+    }
     const d=await r.json();
     const data=(d.steps||[]).flatMap(s=>s.content||[]).find(c=>c.data)?.data;
     if(!data) continue;
-    const bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0));
-    const buffer=await audioCtx().decodeAudioData(bytes.buffer);
-    return {buffer,text,...align(text,buffer)};
+    if(text.length<120) remember(text,data);
+    return fromBase64(data,text);
   }
-  ttsCooling=Date.now()+600000;
   throw new Error("gemini tts unavailable");
+}
+let lastVoice="";
+const cacheKey=t=>"https://maya.cache/voice/"+encodeURIComponent(t);
+async function remember(text,data){try{await (await caches.open("maya-voice")).put(cacheKey(text),new Response(data))}catch{}}
+async function cachedVoice(text){
+  const hit=await (await caches.open("maya-voice")).match(cacheKey(text));
+  if(!hit) throw new Error("not cached");
+  return fromBase64(await hit.text(),text);
+}
+async function fromBase64(data,text){
+  const bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0));
+  const buffer=await audioCtx().decodeAudioData(bytes.buffer);
+  return {buffer,text,...align(text,buffer)};
+}
+// Google Cloud Chirp 3 HD: a natural voice with a large monthly free allowance
+async function chirpVoice(text){
+  const r=await fetch("https://texttospeech.googleapis.com/v1/text:synthesize",{
+    method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.tkey},
+    body:JSON.stringify({input:{text},voice:{languageCode:"en-US",name:"en-US-Chirp3-HD-Sulafat"},audioConfig:{audioEncoding:"LINEAR16"}})
+  });
+  if(!r.ok) throw new Error("chirp "+r.status);
+  const d=await r.json();
+  store.set("chirp-"+month(),store.get("chirp-"+month(),0)+text.length);
+  if(text.length<120) remember(text,d.audioContent);
+  return fromBase64(d.audioContent,text);
 }
 function systemVoice(text){
   return new Promise(res=>{
@@ -238,7 +272,7 @@ async function play(v){
   if(head){
     head.speakAudio({audio:v.buffer,words:v.words,wtimes:v.wtimes,wdurations:v.wdurations,
       markers:marks.map(m=>()=>caption(m.text)),mtimes:marks.map(m=>m.time)});
-    await sleep(ms+350);
+    await sleep(ms+150);
   }else{
     await new Promise(res=>{
       playing=audioCtx().createBufferSource();playing.buffer=v.buffer;playing.connect(audioCtx().destination);
@@ -251,47 +285,99 @@ async function play(v){
 }
 async function speak(text,alive){
   if(!text) return;
-  let v=null;
-  // most natural voice first: Gemini, then Azure, then the phone
-  if(Date.now()>ttsCooling) try{v=await within(12000,geminiVoice(text))}catch(e){console.warn(e);ttsCooling=Math.max(ttsCooling,Date.now()+60000)}
-  if(!v&&alive()&&cfg.akey&&cfg.aregion&&!azureOff) try{v=await within(8000,azureVoice(text))}catch(e){console.warn(e)}
+  let v=null;const t0=performance.now();
+  // natural voices first, the phone's own voice only as a last resort
+  try{v=await cachedVoice(text);lastVoice="שמור"}catch{}
+  if(!v&&cfg.tkey&&store.get("chirp-"+month(),0)<900000) try{v=await within(8000,chirpVoice(text));lastVoice="Chirp"}catch(e){console.warn(e)}
+  if(!v&&alive()) try{v=await within(12000,geminiVoice(text));lastVoice="Gemini"}catch(e){console.warn(e)}
+  if(!v&&alive()&&cfg.akey&&cfg.aregion&&!azureOff) try{v=await within(8000,azureVoice(text));lastVoice="Azure"}catch(e){console.warn(e)}
+  if(!v) lastVoice="הטלפון";
   if(!alive()) return;
+  onVoiceReady?.((performance.now()-t0)/1000);onVoiceReady=null;
   status("Maya מדברת…");
-  if(v) await play(v); else await systemVoice(text);
+  if(v) await play(v); else {status("הקול הטבעי לא זמין כרגע (כנראה נגמרה המכסה), משתמשת בקול של הטלפון");await systemVoice(text)}
 }
+let onVoiceReady=null;
 function hush(){
   head?.stopSpeaking();try{playing?.stop()}catch{}
   captionTimers.forEach(clearTimeout);caption("");
   window.speechSynthesis?.cancel();mouth(false);
 }
 
+/* ---------- openers (no model call, so the conversation starts at once) ---------- */
+const OPENERS={
+  daily:["Hi! What was the best part of your day so far?","Hey! What are your plans for this weekend?","Hi there! What have you been busy with lately?","Hello! If you had a free day tomorrow, what would you do?"],
+  business:["Let's talk business. What does your team do, and what's your part in it?","Imagine we're in a meeting. What idea would you like to pitch today?","Tell me about a decision you had to make at work recently."],
+  interview:["Welcome to the interview. Which role are you applying for?","Thanks for coming in. Tell me a bit about yourself."],
+  travel:["Welcome to the airport check-in desk. Where are you flying today?","Good evening, welcome to our hotel. How can I help you?"],
+  restaurant:["Hi, welcome in! Do you have a reservation?","Hello! What are you looking for in our shop today?"],
+  phone:["Hello, customer service, this is Maya speaking. How can I help?","Hi, this is Maya calling about your appointment. Is now a good time?"],
+  legal:["Let's talk law. How would you explain ownership to a friend?","What's a legal topic you studied recently? Explain it simply."],
+  debate:["Here's a question. Is working from home better than working at the office?","Do you think social media does more good or harm?"]
+};
+const opener=mode=>{
+  const list=OPENERS[mode];if(!list) return "";
+  const n=store.get("opener-"+mode,0);store.set("opener-"+mode,n+1);
+  return list[n%list.length];
+};
+
+/* keep only corrections of something that was really said in this turn */
+const norm=t=>(" "+(t||"").toLowerCase().replace(/[’`]/g,"'").replace(/[^a-z0-9' ]+/g," ").replace(/\s+/g," ").trim()+" ");
+function realCorrections(j){
+  const heard=norm(j.heard);
+  return (j.corrections||[]).filter(c=>c.said&&c.better&&norm(c.said)!==norm(c.better)&&heard.includes(norm(c.said))).slice(0,2);
+}
+function repeatPassed(j,fixes){
+  const heard=norm(j.heard);
+  const stillWrong=fixes.some(c=>!norm(c.better).includes(norm(c.said))&&heard.includes(norm(c.said)));
+  return !!j.passed&&!stillWrong;
+}
+
 /* ---------- Gemini with model fallback ---------- */
-const cooling={};
-async function gemini(parts){
-  const system=`You are Maya, a warm, sharp English speaking coach in a voice app. The learner's native language is Hebrew. Level: ${$("level").value}.
+const cooling={},noThinking={};
+function systemPrompt(retry){
+  const common=`You are Maya, a warm, sharp English speaking coach in a voice app. The learner's native language is Hebrew. Level: ${$("level").value}.
+Transcribe EXACTLY what is said in the attached audio, keeping every mistake; never clean it up and never invent words.
+"command" is "stop" if the learner asks to stop or pause the conversation, "repeat" if they ask to hear it again, "skip" if they ask to skip or move on, "ignore" if the audio has no speech addressed to you (noise, radio), otherwise "".`;
+  if(retry) return common+`
+The learner was just corrected and is now repeating this sentence: ${JSON.stringify(retry.target)}
+The mistakes to fix were: ${JSON.stringify(retry.fixes.map(c=>({wrong:c.said,right:c.better})))}
+"passed" is true only if the audio really contains the right forms. Small differences in other words are fine. Judge what you hear, not what you expect.
+"tip_he" is a very short tip in Hebrew if not passed, otherwise "".
+Return only JSON: {"command":string,"heard":string,"passed":boolean,"tip_he":string}`;
+  return common+`
 Scenario: ${MODES[$("mode").value][1]}.
 ${$("mode").value==="drill"?"Past mistakes: "+JSON.stringify(store.get("mistakes",[]).slice(-15)):""}
-Run it as questions and answers: react briefly to what they said, then ask exactly ONE question. Keep reply under 45 words.
-If audio is attached, transcribe EXACTLY what was said, keeping every mistake; never clean it up.
-Correct mainly word choice, expressions and sentence structure, plus clear pronunciation problems you actually hear. Only real problems, at most 4. If it was good, return no corrections.
-Return only JSON: {"heard":string,"corrections":[{"said":string,"better":string,"why_he":string}],"natural_version":string,"pronunciation_he":string,"spoken_fix":string,"reply":string,"command":string}
-why_he and pronunciation_he are in Hebrew. pronunciation_he may be empty. For the opening turn, only "reply" is non-empty.
-The learner is often driving and only listening. "spoken_fix" is one short spoken English sentence with the single most important correction, like: Quick tip: say "I agree", not "I am agree". Empty if nothing important.
-"command" is "stop" if the learner asks to stop or pause the conversation, "repeat" if they ask to repeat, "ignore" if the audio has no speech addressed to you (noise, radio), otherwise "". Never invent words for unclear audio. When command is not "", reply may be empty.`;
-  const contents=turns.slice(-12).map(t=>({role:t.role,parts:[{text:t.text}]}));
+Run it as questions and answers: react briefly to what they said, then ask exactly ONE question. Keep reply under 25 words. Never put a correction inside reply.
+Correct ONLY the audio attached to this turn. Earlier turns are context only: never correct them again.
+Give at most 2 corrections, the ones that matter most: wrong grammar, word choice, expression or sentence structure. Skip style preferences. If it was fine, return an empty list; most good sentences need no correction.
+"said" must be copied word for word from "heard". "target" is the learner's corrected sentence, only the sentence that had the mistake, at most 16 words, empty if no corrections.
+why_he and pronunciation_he are in Hebrew. pronunciation_he only for a clear problem you actually hear, otherwise "". For a text-only opening turn, only "reply" is non-empty.
+Return only JSON, in this order: {"command":string,"heard":string,"corrections":[{"said":string,"better":string,"why_he":string}],"target":string,"reply":string,"pronunciation_he":string}`;
+}
+async function gemini(parts,retry,signal){
+  const contents=retry?[]:turns.slice(-10).map(t=>({role:t.role,parts:[{text:t.text}]}));
   contents.push({role:"user",parts});
   const models=cfg.models.split(",").map(s=>s.trim()).filter(Boolean);
   let last="לא הוגדר מודל";
   for(const m of models){
     if(cooling[m]>Date.now()) {last="המכסה הסתיימה כרגע בכל המודלים";continue}
-    const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`,{
-      method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.gkey},
-      body:JSON.stringify({systemInstruction:{parts:[{text:system}]},contents,generationConfig:{responseMimeType:"application/json"}})
+    const limit=()=>{const c=new AbortController();setTimeout(()=>c.abort(),15000);signal?.addEventListener("abort",()=>c.abort());return c.signal};
+    // as little "thinking" as the model allows: it is the main source of delay
+    const call=()=>fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`,{
+      method:"POST",headers:{"Content-Type":"application/json","x-goog-api-key":cfg.gkey},signal:limit(),
+      body:JSON.stringify({systemInstruction:{parts:[{text:systemPrompt(retry)}]},contents,generationConfig:{responseMimeType:"application/json",...(noThinking[m]?{}:{thinkingConfig:{thinkingLevel:/lite/.test(m)?"minimal":"low"}})}})
     });
+    let r;
+    if(signal?.aborted) throw new Error("cancelled");
+    try{
+      r=await call();
+      if(r.status===400&&!noThinking[m]){noThinking[m]=true;r=await call()}
+    }catch(e){if(signal?.aborted) throw e;last="אין תשובה מהשרת";continue}
     if(r.ok){
       const d=await r.json();
       const txt=(d.candidates?.[0]?.content?.parts||[]).filter(p=>!p.thought).map(p=>p.text||"").join("");
-      try{const j=JSON.parse(txt.replace(/^```(json)?|```$/g,"").trim());if(j.reply||j.command)return j}catch{}
+      try{const j=JSON.parse(txt.replace(/^```(json)?|```$/g,"").trim());if(retry?typeof j.passed==="boolean"||j.command:j.reply||j.command)return j}catch{}
       last="התקבלה תשובה לא תקינה";continue;
     }
     const err=await r.json().catch(()=>({}));
@@ -362,6 +448,154 @@ async function assessor(){
   };
 }
 
+/* ---------- live conversation: your voice streams to the model while you speak ---------- */
+const LIVE_MODEL="gemini-3.8-live";
+let live=null;
+const b64=buf=>{const u=new Uint8Array(buf);let s="";for(let i=0;i<u.length;i+=32768) s+=String.fromCharCode(...u.subarray(i,i+32768));return btoa(s)};
+function livePrompt(){
+  const mode=$("mode").value;
+  return `You are Maya, a warm, sharp English speaking coach, talking by voice with a Hebrew speaker who is often driving. Level: ${$("level").value}. Speak only English, clearly and naturally.
+Scenario: ${MODES[mode][1]}.
+${mode==="drill"?"Practise these past mistakes: "+JSON.stringify(store.get("mistakes",[]).slice(-15)):""}
+Keep every turn short: react briefly, then ask exactly ONE question.
+When the learner's latest sentence has a real mistake in grammar, word choice, expression or sentence structure, call log_correction, then ${cfg.retry?'say "Quick fix. Try saying:" followed by the corrected sentence, and STOP without asking a new question. When they repeat it, listen carefully: if it is right, praise briefly and continue; if not, let them try once more, then move on':'say the corrected sentence briefly and continue'}.
+Never repeat a correction for something they already fixed or did not say in their latest turn. Most good sentences need no correction. Never correct your own guess of unclear audio; ask them to repeat.
+If they ask to stop the conversation, say a short goodbye and call end_conversation.`;
+}
+function liveSetup(){
+  return {setup:{
+    model:"models/"+LIVE_MODEL,
+    generationConfig:{responseModalities:["AUDIO"],speechConfig:{voiceConfig:{prebuiltVoiceConfig:{voiceName:"Sulafat"}}}},
+    systemInstruction:{parts:[{text:livePrompt()}]},
+    tools:[{functionDeclarations:[
+      {name:"log_correction",description:"Save one correction of the learner's latest sentence so it appears on screen.",behavior:"NON_BLOCKING",
+       parameters:{type:"OBJECT",properties:{said:{type:"STRING"},better:{type:"STRING"},why_he:{type:"STRING",description:"short explanation in Hebrew"}},required:["said","better","why_he"]}},
+      {name:"end_conversation",description:"The learner asked to stop.",behavior:"NON_BLOCKING",parameters:{type:"OBJECT",properties:{}}}
+    ]}],
+    // the app decides when you finished speaking (it knows how to ignore road noise)
+    realtimeInputConfig:{automaticActivityDetection:{disabled:true}},
+    inputAudioTranscription:{},outputAudioTranscription:{}
+  }};
+}
+const newTurn=()=>({heard:"",said:"",fixes:[],nodes:[],at:0,played:false,done:false,first:0,stop:false,canPlay:false,sentAt:0});
+function openLive(id){
+  return new Promise((res,rej)=>{
+    const ws=new WebSocket("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key="+encodeURIComponent(cfg.gkey));
+    ws.binaryType="arraybuffer";
+    const me={ws,id,turn:newTurn(),waiting:[],watch:null,meter:null,open:false,send:o=>{if(ws.readyState===1) ws.send(JSON.stringify(o))}};
+    const timer=setTimeout(()=>{ws.close();rej(new Error("timeout"))},6000);
+    ws.onopen=()=>me.send(liveSetup());
+    ws.onmessage=e=>{
+      const m=JSON.parse(typeof e.data==="string"?e.data:new TextDecoder().decode(e.data));
+      if(m.setupComplete){clearTimeout(timer);me.open=true;res(me);return}
+      if(live===me&&id===session) liveMessage(me,m);
+    };
+    ws.onclose=()=>{clearTimeout(timer);if(!me.open) rej(new Error("closed"));else if(live===me&&id===session) liveFailed()};
+  });
+}
+function liveMessage(me,m){
+  const t=me.turn,c=m.serverContent;
+  if(m.toolCall){
+    for(const f of m.toolCall.functionCalls||[]){
+      if(f.name==="log_correction"&&f.args?.better&&!fixedLog.some(x=>x.said===f.args.said)) t.fixes.push(f.args);
+      if(f.name==="end_conversation") t.stop=true;
+      me.send({toolResponse:{functionResponses:[{id:f.id,name:f.name,response:{result:"ok",scheduling:"SILENT"}}]}});
+    }
+  }
+  if(m.goAway) return liveFailed();
+  if(!c) return;
+  if(c.inputTranscription?.text) t.heard+=c.inputTranscription.text;
+  if(c.outputTranscription?.text){
+    t.said+=c.outputTranscription.text;
+    caption(t.said.trim().split(/\s+/).slice(-9).join(" "));
+  }
+  for(const p of c.modelTurn?.parts||[]) if(p.inlineData?.data){
+    if(!t.first) t.first=performance.now();
+    clearTimeout(me.watch);
+    if(t.canPlay) playChunk(t,p.inlineData.data);else me.waiting.push(p.inlineData.data);
+  }
+  if(c.turnComplete&&(t.first||t.said)){t.done=true;finishLive(me)}
+}
+let meter=null;
+function liveOut(){
+  const ctx=audioCtx();
+  if(meter?.context!==ctx){meter=ctx.createAnalyser();meter.fftSize=1024;meter.connect(ctx.destination)}
+  return meter;
+}
+function playChunk(t,data){
+  const bytes=Uint8Array.from(atob(data),c=>c.charCodeAt(0)),pcm=new Int16Array(bytes.buffer,0,bytes.length>>1);
+  if(!pcm.length) return;
+  const ctx=audioCtx(),buffer=ctx.createBuffer(1,pcm.length,24000),ch=buffer.getChannelData(0);
+  for(let i=0;i<pcm.length;i++) ch[i]=pcm[i]/32768;
+  const node=ctx.createBufferSource();node.buffer=buffer;node.connect(liveOut());
+  t.at=Math.max(t.at,ctx.currentTime+.05);node.start(t.at);t.at+=buffer.duration;t.nodes.push(node);
+  status("Maya מדברת…");
+}
+// open and close the character's mouth with the loudness of the sound
+function moveMouth(on){
+  clearInterval(moveMouth.timer);
+  const set=v=>{if(head) head.setFixedValue("jawOpen",v);else $("mouth").setAttribute("ry",4+(v||0)*18)};
+  if(!on) return set(null);
+  const data=new Float32Array(1024);
+  moveMouth.timer=setInterval(()=>{
+    liveOut().getFloatTimeDomainData(data);
+    let sum=0;for(const x of data) sum+=x*x;
+    set(Math.min(.55,Math.sqrt(sum/data.length)*3.5));
+  },60);
+}
+async function replyMode(me){
+  await speakerMode();
+  if(live!==me||me.id!==session) return;
+  const t=me.turn;t.canPlay=true;moveMouth(true);
+  me.waiting.splice(0).forEach(d=>playChunk(t,d));
+  finishLive(me);
+}
+function finishLive(me){
+  const t=me.turn;
+  if(!t.done||!t.canPlay||t.played) return;
+  t.played=true;
+  const left=Math.max(0,(t.at-audioCtx().currentTime)*1000);
+  setTimeout(()=>{
+    if(live!==me||me.id!==session) return;
+    moveMouth(false);
+    const heard=t.heard.trim(),said=t.said.trim();
+    if(t.sentAt){
+      const all=store.get("mistakes",[]);
+      for(const f of t.fixes){all.push(f);fixedLog.push({said:f.said,better:f.better})}
+      store.set("mistakes",all.slice(-100));
+      const card=show({heard,corrections:t.fixes,reply:said},null,true,"");
+      card?.append(el("div","small",`זמן תגובה: ${((t.first-t.sentAt)/1000).toFixed(1)} ש׳ (שיחה חיה)`));
+      turns.push({role:"user",text:heard||"(unclear)"},{role:"model",text:said});
+    }else{show({reply:said},null,false);turns.push({role:"user",text:"Start the conversation."},{role:"model",text:said})}
+    lastSaid=said;
+    if(t.stop) return stop();
+    me.turn=newTurn();listen();
+  },left+150);
+}
+// no answer in time: ask the model for a reply in the regular way from now on
+function awaitReply(me){
+  clearTimeout(me.watch);
+  me.watch=setTimeout(()=>{if(live===me&&me.id===session&&!me.turn.first) liveFailed()},9000);
+}
+function closeLive(){
+  const me=live;live=null;
+  if(!me) return;
+  clearTimeout(me.watch);moveMouth(false);
+  for(const n of me.turn.nodes) try{n.stop()}catch{}
+  me.ws.close();
+}
+function liveFailed(){
+  if(!live) return;
+  const answering=state!=="listening";
+  closeLive();
+  status("השיחה החיה נותקה, ממשיכים בשיטה הרגילה");
+  if(answering||talking){
+    setState("speaking");
+    const id=session;
+    speakerMode().then(()=>systemVoice("Sorry, the connection dropped. Please say that again.")).then(()=>{if(id===session) listen()});
+  }
+}
+
 /* ---------- UI ---------- */
 function show(j,pron,isAnswer,note){
   if(isAnswer){
@@ -384,19 +618,29 @@ function show(j,pron,isAnswer,note){
     $("log").append(me);
   }
   if(j.reply) $("log").append(el("div","msg en",j.reply));
+  return isAnswer?[...$("log").querySelectorAll(".msg.me")].pop():null;
 }
 /* ---------- hands-free conversation ---------- */
-let session=0,state="off",mic=null,wakeLock=null,lastSaid="";
-let floor=.006,preroll=[],chunks=[],loud=0,quiet=0,heardMs=0,talking=false,scorer=null;
+let pending=null,fixedLog=[],session=0,state="off",mic=null,wakeLock=null,lastSaid="";
+let floor=.006,levels=[],speech=0,preroll=[],chunks=[],loud=0,quiet=0,heardMs=0,talking=false,scorer=null;
 
+let micCtx=null; // created on the first tap and reused, so no more taps are needed
 async function openMic(){
-  const ctx=new (window.AudioContext||window.webkitAudioContext)();ctx.resume().catch(()=>{});
-  let stream;
-  try{stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}})}catch(e){ctx.close();throw e}
+  micCtx??=new (window.AudioContext||window.webkitAudioContext)();
+  const ctx=micCtx;
+  route("play-and-record");
+  const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true,autoGainControl:true}});
+  ctx.resume().catch(()=>{});
   const src=ctx.createMediaStreamSource(stream),node=ctx.createScriptProcessor(4096,1,1),mute=ctx.createGain();
   mute.gain.value=0;src.connect(node);node.connect(mute);mute.connect(ctx.destination);
   node.onaudioprocess=e=>onAudio(e.inputBuffer.getChannelData(0),ctx.sampleRate);
-  return {close(){node.onaudioprocess=null;stream.getTracks().forEach(t=>t.stop());ctx.close()}};
+  return {close(){node.onaudioprocess=null;src.disconnect();node.disconnect();stream.getTracks().forEach(t=>t.stop())}};
+}
+// release the mic before Maya speaks, so the car or headphones go back to normal playback
+async function speakerMode(){
+  mic?.close();mic=null;route("playback");
+  await sleep(350);
+  audioCtx().resume?.().catch(()=>{});
 }
 function to16k(f,rate){
   const n=Math.floor(f.length*16000/rate),out=new Int16Array(n),step=rate/16000;
@@ -407,17 +651,35 @@ function to16k(f,rate){
   }
   return out;
 }
-function resetVad(){preroll=[];chunks=[];loud=quiet=heardMs=0;talking=false;scorer=null}
+let early=null,earlyCount=0;
+function joinPcm(list){const pcm=new Int16Array(list.reduce((a,c)=>a+c.length,0));let o=0;for(const c of list){pcm.set(c,o);o+=c.length}return pcm}
+function ask(pcm,retry,pron,signal){
+  const audio={inlineData:{mimeType:"audio/wav",data:wavBase64(pcm)}};
+  return gemini([audio,{text:retry?"This is my second try.":"This is my spoken answer."+(pron?" Pronunciation assessment data: "+JSON.stringify(pron):"")}],retry,signal);
+}
+function cancelEarly(){early?.ctrl.abort();early=null}
+function startEarly(){
+  const ctrl=new AbortController(),result=ask(joinPcm(chunks),pending,null,ctrl.signal);
+  result.catch(()=>{});earlyCount++;early={ctrl,result};
+}
+function resetVad(){cancelEarly();earlyCount=0;preroll=[];chunks=[];speech=0;loud=quiet=heardMs=0;talking=false;scorer=null}
+const sendPcm=p=>live?.send({realtimeInput:{audio:{data:b64(p.slice().buffer),mimeType:"audio/pcm;rate=16000"}}});
 function onAudio(f,rate){
   if(state!=="listening") return;
   const ms=f.length/rate*1000,pcm=to16k(f,rate);
   let sum=0;for(const x of f) sum+=x*x;
-  const rms=Math.sqrt(sum/f.length),isLoud=rms>Math.max(.012,floor*2.5);
+  const rms=Math.sqrt(sum/f.length);
+  // background noise = the quietest tenth of the last few seconds, so road noise is not mistaken for speech
+  levels.push(rms);if(levels.length>70) levels.shift();
+  if(levels.length>=5) floor=[...levels].sort((a,b)=>a-b)[Math.floor(levels.length*.1)];
+  const isLoud=rms>Math.max(.012,floor*2.2,speech*.15);
+  if(isLoud) speech=speech?speech*.9+rms*.1:rms;
   if(!talking){
     preroll.push(pcm);if(preroll.length>8) preroll.shift();
-    if(isLoud){loud+=ms}else{loud=0;floor=floor*.9+rms*.1}
+    if(isLoud){loud+=ms}else{loud=0}
     if(loud>=160){
       talking=true;chunks=preroll.slice();heardMs=chunks.length*ms;status("שומעת אותך…");
+      if(live){live.send({realtimeInput:{activityStart:{}}});chunks.forEach(sendPcm);return}
       // score pronunciation while you are still talking
       if(cfg.akey&&cfg.aregion&&!azureOff&&usedSec()<5*3600){
         const early=chunks.slice(),mine=scorer={queue:early,live:null};
@@ -428,8 +690,12 @@ function onAudio(f,rate){
     return;
   }
   chunks.push(pcm);heardMs+=ms;
+  if(live){sendPcm(pcm);quiet=isLoud?0:quiet+ms;if(quiet>=cfg.pause*1000||heardMs>=45000) endTurn();return}
   if(scorer){if(scorer.live)scorer.live.write(pcm);else scorer.queue.push(pcm)}
   quiet=isLoud?0:quiet+ms;
+  if(isLoud) cancelEarly();
+  // (with Azure scoring on, the score is only ready at the end, so no head start there)
+  else if(!early&&!scorer&&earlyCount<4&&quiet>=600&&quiet<cfg.pause*1000) startEarly();
   if(quiet>=cfg.pause*1000||heardMs>=45000) endTurn();
 }
 
@@ -447,40 +713,84 @@ function frame(){
   if(document.body.classList.contains("live")) head.setView("upper",{cameraDistance:0});
   else head.setView("head",{cameraDistance:.5});
 }
-function listen(){resetVad();setState("listening");status("מקשיבה… דבר כשתרצה (לחיצה על הדמות מסיימת תור)")}
+async function listen(){
+  const id=session;
+  if(!mic){
+    try{
+      const m=await openMic();
+      if(id!==session||mic){m.close();return}
+      mic=m;
+    }catch{if(id===session) stop("המיקרופון לא נפתח. לחץ \"התחל שיחה\" כשהרכב עומד.");return}
+  }
+  resetVad();setState("listening");status("מקשיבה… דבר כשתרצה (לחיצה על הדמות מסיימת תור)");
+}
 
 async function say(text,id){
   if(id!==session) return;
-  setState("speaking");await speak(text,()=>id===session);
+  setState("speaking");await speakerMode();
+  if(id===session) await speak(text,()=>id===session);
 }
 async function start(){
   if(!cfg.gkey){openSettings();return}
-  const id=++session;unlock();setState("thinking");status("Maya חושבת…");
-  turns=[];$("log").textContent="";$("caption").textContent="";azureOff=false;
+  const id=++session;unlock();
+  micCtx??=new (window.AudioContext||window.webkitAudioContext)();micCtx.resume().catch(()=>{});setState("thinking");status("Maya חושבת…");
+  turns=[];pending=null;fixedLog=[];$("log").textContent="";$("caption").textContent="";azureOff=false;
   try{mic=await openMic()}catch{stop("אין גישה למיקרופון. אשר אותה בהגדרות.");return}
   if(id!==session){mic.close();mic=null;return}
   navigator.wakeLock?.request("screen").then(l=>{if(id===session)wakeLock=l;else l.release()}).catch(()=>{});
+  if(cfg.live){
+    try{
+      const me=await openLive(id);
+      if(id!==session){me.ws.close();return}
+      live=me;setState("speaking");
+      me.send({realtimeInput:{text:"Start the conversation now with a short greeting and your first question."}});
+      awaitReply(me);replyMode(me);return;
+    }catch(e){console.warn("live",e);if(id!==session) return;status("שיחה חיה לא זמינה, ממשיכים בשיטה הרגילה")}
+  }
   try{
     const kickoff="Start the conversation now with a short greeting and your first question.";
-    const j=await gemini([{text:kickoff}]);
+    let first=opener($("mode").value);
+    if(!first) first=(await gemini([{text:kickoff}])).reply;
     if(id!==session) return;
-    turns.push({role:"user",text:kickoff},{role:"model",text:j.reply});
-    show(j,null,false);lastSaid=j.reply;
-    await say(j.reply,id);
+    turns.push({role:"user",text:kickoff},{role:"model",text:first});
+    show({reply:first},null,false);lastSaid=first;
+    await say(first,id);
     if(id===session) listen();
   }catch(e){if(id===session) stop("שגיאה: "+e.message)}
 }
+function summary(){
+  if(!fixedLog.length) return;
+  const d=el("div","msg");d.append(el("b",null,`סיכום השיחה: ${fixedLog.length} תיקונים`));
+  for(const c of fixedLog){const l=el("div","en");l.append(el("span","said",c.said),el("span",null," → "),el("span","better",c.better),el("span",null,c.ok===true?" ✅":c.ok===false?" 🔁":""));d.append(l)}
+  $("log").append(d);fixedLog=[];
+}
 function stop(message){
-  session++;setState("off");scorer?.ready.then(x=>x.end()).catch(()=>{});resetVad();hush();
-  mic?.close();mic=null;wakeLock?.release().catch(()=>{});wakeLock=null;
+  session++;closeLive();pending=null;summary();setState("off");scorer?.ready.then(x=>x.end()).catch(()=>{});resetVad();hush();
+  mic?.close();mic=null;route("auto");wakeLock?.release().catch(()=>{});wakeLock=null;
   status(message||"לחץ \"התחל שיחה\"");
+}
+async function secondTry(j,retry,id){
+  const ok=j.command!=="skip"&&repeatPassed(j,retry.fixes);
+  const me=el("div","msg me");me.append(el("div","en",j.heard||""),el("div",ok?"small better":"small",ok?"תוקן ✅":j.tip_he||"עוד לא מדויק"));$("log").append(me);
+  retry.tries++;
+  if(!ok&&j.command!=="skip"&&retry.tries<2){
+    lastSaid=`Almost. Listen and try once more: ${retry.target}`;
+  }else{
+    retry.logged.forEach(c=>c.ok=ok);pending=null;
+    $("log").append(el("div","msg en",retry.next));
+    lastSaid=(ok?"Perfect! ":j.command==="skip"?"Okay. ":"Good effort, we'll practise it again. ")+retry.next;
+  }
+  await say(lastSaid,id);
 }
 async function endTurn(){
   if(state!=="listening"||!talking) return;
+  if(live){
+    const me=live;me.send({realtimeInput:{activityEnd:{}}});me.turn.sentAt=performance.now();
+    setState("speaking");resetVad();status("Maya עונה…");awaitReply(me);replyMode(me);return;
+  }
   const id=session,parts16=chunks,mine=scorer;
   setState("thinking");status("Maya חושבת…");
-  const pcm=new Int16Array(parts16.reduce((a,c)=>a+c.length,0));
-  let o=0;for(const c of parts16){pcm.set(c,o);o+=c.length}
+  const pcm=joinPcm(parts16),head0=early;early=null; // keep the request already under way
   resetVad();
   try{
     let pron=null,note="";
@@ -489,25 +799,41 @@ async function endTurn(){
       if(usedSec()>=5*3600) note="מצב גיבוי: מכסת Azure החודשית נגמרה, בלי ציון הגייה.";
       else if(azureOff) note="מצב גיבוי: Azure לא זמין כרגע, בלי ציון הגייה.";
     }
-    const parts=[{inlineData:{mimeType:"audio/wav",data:wavBase64(pcm)}},{text:"This is my spoken answer."+(pron?" Pronunciation assessment data: "+JSON.stringify(pron):"")}];
-    const j=await gemini(parts);
+    const retry=pending,t0=performance.now();
+    let j=null;
+    if(head0) j=await head0.result.catch(()=>null);
+    if(!j&&id===session) j=await ask(pcm,retry,pron);
     if(id!==session) return;
+    const think=(performance.now()-t0)/1000;
     if(j.command==="stop"){await say("Okay, stopping here. Great work today.",id);if(id===session) stop();return}
     if(j.command==="repeat"){await say(lastSaid,id)}
-    else if(j.command!=="ignore"&&j.reply){
+    else if(j.command==="ignore"){}
+    else if(retry) await secondTry(j,retry,id);
+    else if(j.command==="skip"){await say("Sure. Tell me something else that's on your mind.",id)}
+    else if(j.reply){
+      const fixes=realCorrections(j);
       turns.push({role:"user",text:j.heard||"(unclear)"},{role:"model",text:j.reply});
       const all=store.get("mistakes",[]);
-      for(const c of j.corrections||[]) all.push({said:c.said,better:c.better,why_he:c.why_he});
+      for(const c of fixes) all.push({said:c.said,better:c.better,why_he:c.why_he});
       store.set("mistakes",all.slice(-100));
-      show(j,pron,true,note);
-      lastSaid=(cfg.aloud&&j.spoken_fix?j.spoken_fix+" ":"")+j.reply;
+      const again=cfg.retry&&cfg.aloud&&fixes.length&&j.target&&norm(j.target)!==norm(j.heard);
+      const logged=fixes.map(c=>({said:c.said,better:c.better}));fixedLog.push(...logged);
+      const card=show({...j,corrections:fixes,natural_version:again?j.target:"",reply:again?"":j.reply},pron,true,note);
+      onVoiceReady=sec=>card?.append(el("div","small",`זמנים: הבנה ${think.toFixed(1)} ש׳ · קול ${sec.toFixed(1)} ש׳ (${lastVoice})`));
+      if(again){
+        pending={target:j.target,fixes,next:j.reply,logged,tries:0};
+        lastSaid=`Quick fix. Try saying: ${j.target}`;
+      }else{
+        const tip=cfg.aloud&&!again&&fixes.length&&j.target?`Quick tip: ${j.target} `:"";
+        lastSaid=tip+j.reply;
+      }
       await say(lastSaid,id);
     }
   }catch(e){
     console.warn(e);
     if(id!==session) return;
     status("שגיאה: "+e.message);
-    setState("speaking");await systemVoice("Sorry, I had a connection problem. Please say that again.");
+    setState("speaking");await speakerMode();await systemVoice("Sorry, I had a connection problem. Please say that again.");
   }
   if(id===session) listen();
 }
@@ -517,19 +843,19 @@ document.addEventListener("visibilitychange",()=>{
   if(document.visibilityState==="hidden"){if(state!=="off") stop("השיחה נעצרה כי יצאת מהאפליקציה.")}
   else head?.start();
 });
-$("mode").onchange=$("level").onchange=()=>{if(state!=="off") stop();turns=[];$("log").textContent="";$("caption").textContent=""};
+$("mode").onchange=$("level").onchange=()=>{if(state!=="off") stop();turns=[];pending=null;$("log").textContent="";$("caption").textContent=""};
 
 function openSettings(){
   if(state!=="off") stop();
-  $("pause").value=String(cfg.pause);$("aloud").checked=cfg.aloud;
-  $("gkey").value=cfg.gkey;$("akey").value=cfg.akey;$("aregion").value=cfg.aregion;$("models").value=cfg.models;
+  $("pause").value=String(cfg.pause);$("aloud").checked=cfg.aloud;$("retry").checked=cfg.retry;$("live").checked=cfg.live;
+  $("gkey").value=cfg.gkey;$("akey").value=cfg.akey;$("tkey").value=cfg.tkey||"";$("aregion").value=cfg.aregion;$("models").value=cfg.models;
   $("usage").textContent=`שימוש ב-Azure החודש במכשיר הזה: ${Math.round(usedSec()/60)} מתוך 300 דקות (הערכה)`;
   $("settings").showModal();
 }
 $("setBtn").onclick=openSettings;
 $("close").onclick=()=>$("settings").close();
 $("save").onclick=()=>{
-  cfg={gkey:$("gkey").value.trim(),akey:$("akey").value.trim(),aregion:$("aregion").value.trim().toLowerCase(),models:$("models").value.trim()||DEFAULT_MODELS,pause:+$("pause").value,aloud:$("aloud").checked};
+  cfg={gkey:$("gkey").value.trim(),akey:$("akey").value.trim(),tkey:$("tkey").value.trim(),aregion:$("aregion").value.trim().toLowerCase(),models:$("models").value.trim()||DEFAULT_MODELS,pause:+$("pause").value,aloud:$("aloud").checked,retry:$("retry").checked,live:$("live").checked};
   store.set("cfg",cfg);azureOff=false;$("settings").close();status("נשמר. לחץ \"התחל שיחה\"");
 };
 $("histBtn").onclick=()=>{
